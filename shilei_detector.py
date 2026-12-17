@@ -58,7 +58,7 @@ DEMOTED_LEIXIANG = {}
 LS_SHARE = {}
 LS_ORDER = {}   # {(事类, 维度key, 符号): 顺序}  顺序越小越核心，99=核心标记
 LS_ORDER_MODE = 'flat'
-LS_SHILEI_MULT = {}
+LS_SHILEI_MULT = {"出行": 1.2, "灾厄": 1.2, "感情": 1.2}
 LS_DIM_MULT = {}   # {维度key: 倍数}  按类神所在维度加权   # {事类: 类神权重倍数}  按事类单独放大类神分  # flat / inv / sqrt / core2 / core3
 LS_SHARE_POW = 1.0   # 共享度指数：0=不加权，1=1/共享度，>1=更陡（独有类神权重更高）
 
@@ -79,13 +79,17 @@ DIM_REL_WEIGHT = {}
 # 神煞覆盖：{事类: 关联神煞条数}，神煞维度关系权重 = SHENSHA_MAX ÷ 覆盖
 SHENSHA_COVER = {}
 SHENSHA_MAX = 25
+# 神煞通道专属覆盖：{事类: 非类神神煞条数}
+# 类神走将军通道，不参与神煞通道的找平
+SHENSHA_COVER_TD = {}
+SHENSHA_MAX_TD = 25
 
 # 合法维度（关联类象.维度 只接受这四个值）
-_VALID_DIMS = {'dizhi', 'tianjiang', 'liuqin', 'changsheng', 'shenshalx'}
+_VALID_DIMS = {'dizhi', 'tianjiang', 'liuqin', 'changsheng', 'shenshalx', 'bizhang'}
 
 # 维度 → 关联边 源符号前缀
 _DIM_SRC_PREFIX = {'dizhi': 'dz_', 'tianjiang': 'tj_', 'liuqin': 'lq_',
-                   'changsheng': 'cs_', 'shenshalx': 'ss_'}
+                   'changsheng': 'cs_', 'shenshalx': 'ss_', 'bizhang': 'bz_'}
 
 
 def _route_filter(pos_lx: dict, dim: str, symbol: str, routes: dict, pos_ck=None) -> dict:
@@ -556,6 +560,20 @@ TIANGAN_JIGONG = {
     '己': '未', '庚': '申', '辛': '戌', '壬': '亥', '癸': '丑'
 }
 
+# 披刑：刑日干寄宫
+XING_RELATION = {
+    '寅': '巳', '巳': '申', '申': '寅',  # 无恩之刑
+    '丑': '戌', '戌': '未', '未': '丑',  # 恃势之刑
+    '子': '卯', '卯': '子',              # 无礼之刑
+}
+
+def is_pixing(dizhi: str, ri_gan: str) -> bool:
+    """判断该地支是否刑日干（披刑）"""
+    if not ri_gan or ri_gan not in TIANGAN_JIGONG:
+        return False
+    jigong = TIANGAN_JIGONG[ri_gan]
+    return dizhi in XING_RELATION and XING_RELATION[dizhi] == jigong
+
 
 def parse_sike_positions(sike_str: str, ri_gan: str, ri_zhi: str) -> dict:
     """解析四课，返回每个位置的天将、地支、六亲、长生
@@ -890,9 +908,12 @@ def fetch_all_shilei_rules() -> dict:
     
     # 每次加载先复位，避免多次调用时覆盖数累加
     global DIM_REL_WEIGHT, SHENSHA_COVER, SHENSHA_MAX
+    global SHENSHA_COVER_TD, SHENSHA_MAX_TD
     DIM_REL_WEIGHT = {}
     SHENSHA_COVER = {}
     SHENSHA_MAX = 25
+    SHENSHA_COVER_TD = {}
+    SHENSHA_MAX_TD = 25
     
     result = {}
     with driver.session() as session:
@@ -960,6 +981,14 @@ def fetch_all_shilei_rules() -> dict:
             RETURN sh.name AS n, count(DISTINCT ss) AS cov
         """):
             SHENSHA_COVER[record['n']] = int(record['cov'])
+
+        # 神煞通道专属覆盖数 = 只算"不是类神"的神煞
+        for record in session.run("""
+            MATCH (sh:事类)-[:关联神煞]->(ss:Shensha)
+            WHERE NOT (sh)-[:类神]->(ss)
+            RETURN sh.name AS n, count(DISTINCT ss) AS cov
+        """):
+            SHENSHA_COVER_TD[record['n']] = int(record['cov'])
 
         # 类神（将军）通道：事类直接关联的符号，不依赖类象条件
         # 顺序字段即等级：顺序1=将军（权重最高），顺序越大越接近士兵
@@ -1050,7 +1079,8 @@ def fetch_all_shilei_rules() -> dict:
                 })
 
         SHENSHA_MAX = max(SHENSHA_COVER.values()) if SHENSHA_COVER else 25
-        print(f"[维度关系权重] 已加载 {len(DIM_REL_WEIGHT)} 组 · 神煞覆盖上限 {SHENSHA_MAX} · 跳过非法维度 {len(_bad_dim)} 条 · 系数冲突 {len(_dim_conflict)} 个 · 源符号前缀不符 {len(_prefix_mismatch)} 条")
+        SHENSHA_MAX_TD = max(SHENSHA_COVER_TD.values()) if SHENSHA_COVER_TD else 25
+        print(f"[维度关系权重] 已加载 {len(DIM_REL_WEIGHT)} 组 · 类神通道神煞上限 {SHENSHA_MAX} · 神煞通道上限 {SHENSHA_MAX_TD} · 跳过非法维度 {len(_bad_dim)} 条")
         for _b in _bad_dim[:10]:
             print(f"  ⚠️  非法维度已跳过: {_b[0]} → {_b[1]}  维度={_b[2]!r}")
         if len(_bad_dim) > 10:
@@ -1390,6 +1420,24 @@ def detect_shilei(ke_data: dict, shilei_name: str, detail: bool = False) -> dict
                         changsheng_name = cs_key[3:]
                         dim_details['长生'] = {'symbol': changsheng_name, 'matched': False}
         
+        # 披刑维度（本地计算）
+        if dizhi and ri_gan and is_pixing(dizhi, ri_gan):
+            bz_key = 'BZ_披刑'
+            bz_leixiang = _route_filter(pos_leixiang.get(bz_key, {}), 'bizhang', '披刑', routes, pos_leixiang.get('__ck__', {}).get(bz_key, {}))
+            matched_items = {k: v * shilei_leixiang[k] for k, v in bz_leixiang.items() if k in shilei_leixiang}
+            if matched_items:
+                pos_zhengshu += 1
+                if detail:
+                    dim_details['披刑'] = {
+                        'symbol': '披刑',
+                        'matched': True,
+                        'intersection_count': sum(matched_items.values()),
+                        'intersection_sample': [f"{k}×{v:.1f}" if v != 1 else k for k, v in list(matched_items.items())[:3]]
+                    }
+            else:
+                if detail and '披刑' not in dim_details:
+                    dim_details['披刑'] = {'symbol': '披刑', 'matched': False}
+        
         # 神煞维度
         pos_shensha = set()
         if dizhi and dizhi in shensha_data:
@@ -1666,6 +1714,23 @@ def detect_all_shilei(ke_data: dict, detail: bool = False) -> dict:
                     changsheng_name = cs_key[3:]
                     dim_details['长生'] = {'symbol': changsheng_name, 'matched': False}
             
+            # 披刑维度（本地计算）
+            w_bz = shilei_leixiang.get('bizhang', {})
+            if dizhi and ri_gan and is_pixing(dizhi, ri_gan):
+                bz_key = 'BZ_披刑'
+                bz_leixiang = _route_filter(pos_leixiang.get(bz_key, {}), 'bizhang', '披刑', routes, pos_leixiang.get('__ck__', {}).get(bz_key, {}))
+                matched_items = {k: v * w_bz[k] for k, v in bz_leixiang.items() if k in w_bz}
+                if matched_items:
+                    pos_zhengshu += 1
+                    if detail:
+                        dim_details['披刑'] = {
+                            'symbol': '披刑', 'matched': True,
+                            'intersection_count': sum(matched_items.values()),
+                            'intersection_sample': [f"{k}×{v:.1f}" if v != 1 else k for k, v in list(matched_items.items())[:3]]
+                        }
+                elif detail and dim_details is not None and '披刑' not in dim_details:
+                    dim_details['披刑'] = {'symbol': '披刑', 'matched': False}
+            
             # 神煞维度
             pos_shensha = set()
             if dizhi and dizhi in shensha_data:
@@ -1865,6 +1930,18 @@ def detect_all_for_weight(ke_data: dict) -> dict:
             shensha_data = {}
     
     # 5. 一次查询所有事类规则
+    # ── 配课边课式级预计算（EZJ_03「子卯当逢占贼盗」）──
+    # 子卯同课 = 16处位置同见子、卯
+    # 财乘玄武 = 玄武所乘地支即财爻（财 = 日干所克五行）
+    _all_pos_dz = {pv.get('地支') for pv in positions.values() if pv.get('地支')}
+    _has_zi_mao = ('子' in _all_pos_dz) and ('卯' in _all_pos_dz)
+    _rg_wx = TIANGAN_WUXING.get(ri_gan, '') if ri_gan else ''
+    _cai_wx = WUXING_KE.get(_rg_wx, '') if _rg_wx else ''
+    _xuan_dz = None
+    if isinstance(tianjiang_position, dict):
+        _xuan_dz = next((dz for dz, tj in tianjiang_position.items() if tj == '玄武'), None)
+    _cai_cheng_xuanwu = bool(_cai_wx and _xuan_dz and DIZHI_WUXING.get(_xuan_dz) == _cai_wx)
+
     all_rules = fetch_all_shilei_rules()
     
     # 6. 对每个事类，计算加权分数（含明细）
@@ -2082,6 +2159,37 @@ def detect_all_for_weight(ke_data: dict) -> dict:
                 }
                 dim_matches['长生'] = total_weight
 
+            # 披刑维度（本地计算）
+            bizhang_weights = {**shilei_leixiang.get('leixiang_all', {}), **shilei_leixiang.get('bizhang', {})}
+            if dizhi and ri_gan and is_pixing(dizhi, ri_gan):
+                bz_key = 'BZ_披刑'
+                bz_leixiang = _route_filter(pos_leixiang.get(bz_key, {}), 'bizhang', '披刑', routes, pos_leixiang.get('__ck__', {}).get(bz_key, {}))
+                matched_items = []
+                for lx_name, weight in bz_leixiang.items():
+                    if lx_name in bizhang_weights:
+                        shilei_weight = bizhang_weights[lx_name]
+                        matched_items.append((lx_name, weight, shilei_weight))
+                one_dim_items = [(lx, _ew(lx, w), sw) for lx, w, sw in matched_items if _ew(lx, w) == 1]
+                multi_dim_items = [(lx, _ew(lx, w), sw) for lx, w, sw in matched_items if _ew(lx, w) > 1]
+                _parts = []
+                if one_dim_items:
+                    _parts.append(max(sw for _, _, sw in one_dim_items))
+                _parts.extend(w * sw * MULTI_COEF for _, w, sw in multi_dim_items)
+                total_weight = math.fsum(_parts)
+                matched_str = []
+                for lx_name, weight, shilei_weight in matched_items:
+                    if shilei_weight != 1:
+                        matched_str.append(f"{lx_name}×{shilei_weight:.1f}")
+                    elif weight > 1:
+                        matched_str.append(f"{lx_name}×{weight}")
+                    else:
+                        matched_str.append(lx_name)
+                dim_details['披刑'] = {
+                    'symbol': '披刑',
+                    'matched': matched_str
+                }
+                dim_matches['披刑'] = total_weight
+
             # 神煞类象维度（:神煞类象 节点产出，源符号前缀 ss_）
             ss_keys = [k for k in pos_leixiang.keys() if k.startswith('SS_')]
             if ss_keys:
@@ -2118,6 +2226,13 @@ def detect_all_for_weight(ke_data: dict) -> dict:
             shensha_intersection = {name for name in pos_shensha if name in shilei_shensha}
             # 集合迭代顺序随哈希种子变化 → fsum + sorted 保证与顺序无关
             shensha_weighted_score = math.fsum(sorted(shilei_shensha[name] for name in shensha_intersection))
+
+            # 神煞维度关系权重：SHENSHA_MAX_TD ÷ 非类神覆盖数
+            # 只拉平"实际走神煞通道"的神煞数量差距；类神不计入分母
+            if shensha_intersection:
+                _ss_cov = SHENSHA_COVER_TD.get(shilei_name, 0)
+                if _ss_cov:
+                    shensha_weighted_score *= (SHENSHA_MAX_TD / _ss_cov)
             
             # 应用神煞聚集效应：同一位置命中多个神煞时额外加分
             # 公式：基础分 × (1 + (命中数-1) × 聚集系数)
@@ -2168,12 +2283,15 @@ def detect_all_for_weight(ke_data: dict) -> dict:
                 # ③ 类神分     = 维度单价 × Σ(1 + 准验率_i)，未命中配位则 ×1
                 # 类神边上的 r.权重 不参与计分（历史残留）。
                 def _dim_rel_wei(kind):
+                    # 类神通道单价 = 维度权重，不乘维度关系权重。
+                    # 维度关系权重是「类象覆盖找平系数」（按事类关联类象条数找平），
+                    # 只适用于类象维度计分；类神是单符号直配关系，无覆盖概念，
+                    # 乘了会让类神符号少的/覆盖窄的事类白拿高单价（如子孙六亲×4.0、财运地支×2.667）。
+                    # 神煞类神单价仍按 神煞覆盖数 找平（SHENSHA_MAX ÷ 覆盖）。
                     if kind == 'shensha':
                         _cov = SHENSHA_COVER.get(shilei_name, 0)
                         return (SHENSHA_MAX / _cov) if _cov else 0.0
-                    if kind == 'changsheng':
-                        return 1.0
-                    return DIM_REL_WEIGHT.get((shilei_name, kind), 1.0)
+                    return 1.0
 
                 def _unit_price(kind, dim_key):
                     if kind == 'shensha' and not SHENSHA_COVER.get(shilei_name):
@@ -2340,6 +2458,15 @@ def detect_all_for_weight(ke_data: dict) -> dict:
                                     matched_rates.setdefault(('dizhi', dizhi), []).append(_krate)
                                     matched_hits.append(
                                         f"配课:沐浴遇{_target_liuqin}@{pos_name}(×{1+_krate:.3f})")
+
+                    # 类型7：子卯同课 + 财乘玄武（EZJ_03「子卯当逢占贼盗」）
+                    # conditions_code: {"type": "zimao_caixuan"}
+                    # 含义：16处同见子、卯，且财爻乘玄武 → 子位、卯位各得加成
+                    elif _cc_type == 'zimao_caixuan':
+                        if _has_zi_mao and _cai_cheng_xuanwu and dizhi in ('子', '卯'):
+                            matched_rates.setdefault(('dizhi', dizhi), []).append(_krate)
+                            matched_hits.append(
+                                f"配课:子卯同课+财乘玄武@{dizhi}(×{1+_krate:.3f})")
 
                 # 入账：单价 × Σ(1+准验率)；未命中配位则 ×1
                 # 注意：ls_items / matched_rates 的迭代顺序可能随进程哈希种子变化，
