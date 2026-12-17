@@ -22,6 +22,9 @@ WEIGHT_CONFIG = {}
 # 位置权重（从 Neo4j 加载，键为位置类型名；男/女位置共用同名权重）
 POSITION_WEIGHT = {}
 
+# 五气判定位置开关（1=判，0=不判；古法三处：初传/日干上神/日支上神）
+WUQI_POS_CFG = {'初传': 1.0, '第1课上神': 1.0, '第3课上神': 1.0}
+
 # 2维组合比例（从 Neo4j 加载）
 # key: frozenset(['维度1', '维度2']), value: 比例
 COMBINATION_RATIO = {}
@@ -309,6 +312,20 @@ def load_weight_config():
             weight = record['weight']
             if name and weight is not None:
                 POSITION_WEIGHT[name] = float(weight)
+        # 加载五气判定位置开关（类型='五气位置'）
+        for record in session.run("""
+            MATCH (w:权重配置 {类型: '五气位置'})
+            RETURN w.名称 AS name, w.权重 AS weight
+        """):
+            if record['name'] and record['weight'] is not None:
+                WUQI_POS_CFG[record['name']] = float(record['weight'])
+        # 加载类神事类倍率（类型='类神事类倍率'，名称=事类名）
+        for record in session.run("""
+            MATCH (w:权重配置 {类型: '类神事类倍率'})
+            RETURN w.名称 AS name, w.权重 AS weight
+        """):
+            if record['name'] and record['weight'] is not None:
+                LS_SHILEI_MULT[record['name']] = float(record['weight'])
     
     driver.close()
     print(f"[权重配置] 已加载: 维度权重={WEIGHT_CONFIG}, 位置权重={POSITION_WEIGHT}, 2维组合={len(COMBINATION_RATIO)}个, 3维={len(COMBINATION_RATIO_3D)}个, 4维={len(COMBINATION_RATIO_4D)}个, 5维={len(COMBINATION_RATIO_5D)}个, 6维={len(COMBINATION_RATIO_6D)}个, 聚集系数={JUJI_CONFIG}")
@@ -432,6 +449,31 @@ DIZHI_WUXING = {
 # 五行生克
 WUXING_SHENG = {'木': '火', '火': '土', '土': '金', '金': '水', '水': '木'}
 WUXING_KE = {'木': '土', '土': '水', '水': '火', '火': '金', '金': '木'}
+
+
+def get_wu_qi(symbol_wx, month_wx):
+    """五气：旺=同月令；相=月令生之；休=生月令；囚=克月令；死=月令克之"""
+    if not symbol_wx or not month_wx:
+        return ''
+    if symbol_wx == month_wx:
+        return '旺'
+    if WUXING_SHENG.get(month_wx) == symbol_wx:
+        return '相'
+    if WUXING_SHENG.get(symbol_wx) == month_wx:
+        return '休'
+    if WUXING_KE.get(symbol_wx) == month_wx:
+        return '囚'
+    if WUXING_KE.get(month_wx) == symbol_wx:
+        return '死'
+    return ''
+
+
+def get_yueling_wuxing(ke_data):
+    """月令五行：取四柱月支五行，无四柱时退用月将"""
+    sz = ke_data.get('sizhu') or ''
+    m = re.findall(r'[甲乙丙丁戊己庚辛壬癸]([子丑寅卯辰巳午未申酉戌亥])', sz)
+    mb = m[1] if len(m) >= 2 else (ke_data.get('yuejiang') or '')
+    return DIZHI_WUXING.get(mb, '')
 
 # 天将简称映射
 TIANJIANG_FULL = {
@@ -998,6 +1040,8 @@ def fetch_all_shilei_rules() -> dict:
             '六亲': 'liuqin',
             'Changsheng': 'changsheng',
             'Shensha': 'shensha',
+            'BZ': 'bizhang',      # 披刑：地支刑日干寄宫（本地判定，无类象层）
+            '五气': 'wuqi',        # 五气：地支五行对月令五行的旺相休囚死（本地判定）
         }
         ls_result = session.run("""
             MATCH (s:事类)-[r:类神]->(x)
@@ -1199,6 +1243,7 @@ def detect_shilei(ke_data: dict, shilei_name: str, detail: bool = False) -> dict
     day_str = ke_data.get('day', '')
     ri_gan = day_str[0] if day_str and day_str[0] in '甲乙丙丁戊己庚辛壬癸' else None
     ri_zhi = day_str[1] if day_str and len(day_str) >= 2 and day_str[1] in '子丑寅卯辰巳午未申酉戌亥' else None
+    _yueling_wx = get_yueling_wuxing(ke_data)
     
     # 2. 解析位置（四课、三传、行年、本命）
     positions = {}
@@ -1499,6 +1544,7 @@ def detect_all_shilei(ke_data: dict, detail: bool = False) -> dict:
     day_str = ke_data.get('day', '')
     ri_gan = day_str[0] if day_str and day_str[0] in '甲乙丙丁戊己庚辛壬癸' else None
     ri_zhi = day_str[1] if day_str and len(day_str) >= 2 and day_str[1] in '子丑寅卯辰巳午未申酉戌亥' else None
+    _yueling_wx = get_yueling_wuxing(ke_data)
     
     # 2. 解析位置（四课、三传、行年、本命）
     positions = {}
@@ -1815,6 +1861,7 @@ def detect_all_for_weight(ke_data: dict) -> dict:
     day_str = ke_data.get('day', '')
     ri_gan = day_str[0] if day_str and day_str[0] in '甲乙丙丁戊己庚辛壬癸' else None
     ri_zhi = day_str[1] if day_str and len(day_str) >= 2 and day_str[1] in '子丑寅卯辰巳午未申酉戌亥' else None
+    _yueling_wx = get_yueling_wuxing(ke_data)
     
     # 2. 解析位置（四课、三传、行年、本命）
     positions = {}
@@ -2299,25 +2346,35 @@ def detect_all_for_weight(ke_data: dict) -> dict:
                     return WEIGHT_CONFIG.get(dim_key, 1.0) * _dim_rel_wei(kind)
 
                 ls_items = []   # [(kind, name, 单价, 显示标签)]
+                # 单符号类神倍率：:权重配置{名称:<符号名>}，缺省 1.0
                 if ls.get('dizhi', {}).get(dizhi):
-                    ls_items.append(('dizhi', dizhi, _unit_price('dizhi', '地支'), f"{dizhi}(地支)"))
+                    ls_items.append(('dizhi', dizhi, _unit_price('dizhi', '地支') * WEIGHT_CONFIG.get(dizhi, 1.0), f"{dizhi}(地支)"))
                 if ls.get('tianjiang', {}).get(tianjiang):
-                    ls_items.append(('tianjiang', tianjiang, _unit_price('tianjiang', '天将'), f"{tianjiang}(天将)"))
+                    ls_items.append(('tianjiang', tianjiang, _unit_price('tianjiang', '天将') * WEIGHT_CONFIG.get(tianjiang, 1.0), f"{tianjiang}(天将)"))
                 for _k in liuqin_dz_keys:
                     _n = _k[3:]
                     if ls.get('liuqin', {}).get(_n):
-                        ls_items.append(('liuqin', _n, _unit_price('liuqin', '地支六亲'), f"{_n}(六亲)"))
+                        ls_items.append(('liuqin', _n, _unit_price('liuqin', '地支六亲') * WEIGHT_CONFIG.get(_n, 1.0), f"{_n}(六亲)"))
                 for _k in liuqin_dun_keys:
                     _n = _k[7:]
                     if ls.get('liuqin', {}).get(_n):
-                        ls_items.append(('liuqin', _n, _unit_price('liuqin', '遁干六亲'), f"{_n}(遁干六亲)"))
+                        ls_items.append(('liuqin', _n, _unit_price('liuqin', '遁干六亲') * WEIGHT_CONFIG.get(_n, 1.0), f"{_n}(遁干六亲)"))
                 for _k in changsheng_keys:
                     _n = _k[3:]
                     if ls.get('changsheng', {}).get(_n):
-                        ls_items.append(('changsheng', _n, _unit_price('changsheng', '长生'), f"{_n}(长生)"))
+                        ls_items.append(('changsheng', _n, _unit_price('changsheng', '长生') * WEIGHT_CONFIG.get(_n, 1.0), f"{_n}(长生)"))
                 for _s in sorted(pos_shensha):
                     if ls.get('shensha', {}).get(_s):
-                        ls_items.append(('shensha', _s, _unit_price('shensha', '神煞'), f"{_s}(神煞)"))
+                        # 单神煞类神倍率：:权重配置{类型:'类神符号', 名称:<神煞名>}，缺省 1.0
+                        ls_items.append(('shensha', _s, _unit_price('shensha', '神煞') * WEIGHT_CONFIG.get(_s, 1.0), f"{_s}(神煞)"))
+                # 五气类神：本位置地支五行对月令五行的旺相休囚死（本地判定）
+                if _yueling_wx and WUQI_POS_CFG.get(pos_name, 0) > 0:
+                    _qi = get_wu_qi(DIZHI_WUXING.get(dizhi, ''), _yueling_wx)
+                    if _qi and ls.get('wuqi', {}).get(_qi):
+                        ls_items.append(('wuqi', _qi, _unit_price('wuqi', '五气') * WEIGHT_CONFIG.get(_qi, 1.0), f"{_qi}(五气)"))
+                # 披刑类神：该位置地支刑日干寄宫（本地判定，不走类象层）
+                if ls.get('bizhang', {}).get('披刑') and dizhi and ri_gan and is_pixing(dizhi, ri_gan):
+                    ls_items.append(('bizhang', '披刑', _unit_price('bizhang', '披刑'), '披刑(披刑)'))
                 matched_rates = {}   # {(kind, name): [准验率, ...]}
                 matched_hits = []
 
